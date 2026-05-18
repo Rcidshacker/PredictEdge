@@ -1,0 +1,17 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Credentials — never commit
+.env
+
+# Large raw data files (re-download via fetch scripts)
+codes/backtest/data/acled/ACLED Data*.csv
+codes/backtest/data/polymarket/markets/

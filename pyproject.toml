@@ -1,0 +1,16 @@
+[project]
+name = "predictedge"
+version = "0.1.0"
+description = "Prediction market alpha screener — divergence signal backtest"
+requires-python = ">=3.13"
+dependencies = [
+    "duckdb>=1.5.2",
+    "pandas>=3.0.2",
+    "polymarket-apis>=0.5.8",
+    "pyarrow>=24.0.0",
+    "python-dateutil>=2.9.0.post0",
+    "python-dotenv>=1.2.2",
+    "requests>=2.33.1",
+    "scikit-learn>=1.8.0",
+    "zstandard>=0.25.0",
+]
