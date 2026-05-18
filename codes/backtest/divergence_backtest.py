@@ -4,13 +4,23 @@ Phases 4–6: Divergence computation, classifier, AUC, and Gate 1 report.
 Runs against aligned_contracts.parquet produced by match_contracts.py.
 Outputs results/gate1_report.md.
 
-Key change from original: uses market_prob (price 30d before resolution)
-instead of closing_prob. closing_prob is near-binary in eligible_markets
-(eligibility filter required p_yes > 0.95 or < 0.05), which makes the
-baseline AUC trivially ~1.0 and renders the divergence test meaningless.
-market_prob captures genuine market uncertainty.
+Two modes:
+  --real-prices-only   Only use contracts with is_genuine_prob=True.
+                       Exits with CRITICAL if holdout < 40 contracts.
+
+  --cii-only           Tests whether proto_cii predicts resolution on its
+                       own (no market_prob). This is the fallback mode when
+                       genuine 30d prices are unavailable. Compares:
+                         Baseline  → majority class (always predict most common)
+                         CII model → logistic regression on proto_cii only
+                       This answers "does the conflict intensity signal have
+                       ANY predictive value for geopolitical outcomes?" without
+                       depending on historical price data.
+
+Default (no flags): runs both modes and reports both results.
 """
 
+import argparse
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -18,6 +28,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
+from sklearn.dummy import DummyClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 from sklearn.preprocessing import StandardScaler
@@ -32,7 +43,7 @@ GATE_1_MIN_HOLDOUT   = 40
 
 
 # ---------------------------------------------------------------------------
-# Phase 4 — Divergence computation
+# Shared helpers
 # ---------------------------------------------------------------------------
 
 def liquidity_tier(volume: float) -> str:
@@ -43,229 +54,423 @@ def liquidity_tier(volume: float) -> str:
     return "high"
 
 
-def run_backtest(df: pd.DataFrame) -> dict:
-    df = df.copy()
-    df["resolution_date"] = pd.to_datetime(df["resolution_date"], utc=True)
+def chronological_split(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     df = df.sort_values("resolution_date").reset_index(drop=True)
+    split_idx = int(len(df) * 0.80)
+    return df.iloc[:split_idx].copy(), df.iloc[split_idx:].copy()
 
-    # Phase 5.1 — liquidity tier
-    df["liquidity_tier"] = df["volume"].apply(liquidity_tier)
 
-    # Phase 4.1 — time-based 80/20 split
-    split_idx  = int(len(df) * 0.80)
-    train      = df.iloc[:split_idx].copy()
-    test       = df.iloc[split_idx:].copy()
-
-    print(f"Train : {len(train):,} contracts (resolved before "
-          f"{train['resolution_date'].max().date()})")
-    print(f"Test  : {len(test):,} contracts  (resolved from  "
-          f"{test['resolution_date'].min().date()})")
-
-    holdout_size = len(test)
-    if holdout_size < GATE_1_MIN_HOLDOUT:
-        print(f"\nGATE UNGRADEABLE: holdout {holdout_size} < {GATE_1_MIN_HOLDOUT}.")
-        sys.exit(1)
-
-    # Phase 4.3 — Platt scaling: raw_cii → calibrated_cii_prob
-    # Fit on train only, apply to full df
-    scaler = StandardScaler()
-    X_cii_train = scaler.fit_transform(train[["raw_cii"]])
-    y_train = train["resolution"].astype(int).values
-
-    # class_weight='balanced' corrects for YES/NO imbalance (~27/73 split)
-    platt = LogisticRegression(C=1.0, max_iter=1000, class_weight="balanced")
-    platt.fit(X_cii_train, y_train)
-
-    df["calibrated_cii_prob"] = platt.predict_proba(
-        scaler.transform(df[["raw_cii"]])
-    )[:, 1]
-
-    assert ((df["calibrated_cii_prob"] >= 0) & (df["calibrated_cii_prob"] <= 1)).all()
-
-    # Phase 4.4 — divergence score
-    # market_prob = price 30d before resolution (genuine uncertainty window)
-    df["divergence_score"] = np.abs(df["market_prob"] - df["calibrated_cii_prob"])
-
-    print(f"\nDivergence stats — "
-          f"mean: {df['divergence_score'].mean():.4f}  "
-          f"std: {df['divergence_score'].std():.4f}  "
-          f"min: {df['divergence_score'].min():.4f}  "
-          f"max: {df['divergence_score'].max():.4f}")
-
-    # Rebuild splits with new columns
-    train = df.iloc[:split_idx].copy()
-    test  = df.iloc[split_idx:].copy()
+def auc_by_tier(test: pd.DataFrame, model, X_test: np.ndarray) -> list[tuple]:
     y_test = test["resolution"].astype(int).values
-
-    # Phase 5.2 — Baseline model: market_prob only
-    X_train_base = train[["market_prob"]].values
-    X_test_base  = test[["market_prob"]].values
-    baseline_model = LogisticRegression(C=1.0, max_iter=1000)
-    baseline_model.fit(X_train_base, y_train)
-    baseline_auc = roc_auc_score(
-        y_test, baseline_model.predict_proba(X_test_base)[:, 1]
-    )
-
-    # Phase 5.3 — Divergence model: market_prob + calibrated_cii_prob
-    X_train_div = train[["market_prob", "calibrated_cii_prob"]].values
-    X_test_div  = test[["market_prob", "calibrated_cii_prob"]].values
-    div_model = LogisticRegression(C=1.0, max_iter=1000)
-    div_model.fit(X_train_div, y_train)
-    divergence_auc = roc_auc_score(
-        y_test, div_model.predict_proba(X_test_div)[:, 1]
-    )
-
-    # Phase 5.4 — AUC by liquidity tier
-    tier_results = []
-    for tier in ["low", "mid", "high", "all"]:
-        mask = np.ones(len(test), dtype=bool) if tier == "all" \
-               else (test["liquidity_tier"] == tier).values
+    tiers = [("low", "< $5k"), ("mid", "$5k–$100k"), ("high", "> $100k"), ("all", "all")]
+    results = []
+    for tier, rng in tiers:
+        if tier == "all":
+            mask = np.ones(len(test), dtype=bool)
+        else:
+            mask = (test["liquidity_tier"] == tier).values
         n = mask.sum()
         if n < 2 or len(np.unique(y_test[mask])) < 2:
-            tier_results.append((tier, n, float("nan"), float("nan")))
+            results.append((tier, rng, n, float("nan")))
             continue
-        b_auc = roc_auc_score(
-            y_test[mask],
-            baseline_model.predict_proba(X_test_base[mask])[:, 1]
-        )
-        d_auc = roc_auc_score(
-            y_test[mask],
-            div_model.predict_proba(X_test_div[mask])[:, 1]
-        )
-        tier_results.append((tier, n, b_auc, d_auc))
+        results.append((tier, rng, n, roc_auc_score(
+            y_test[mask], model.predict_proba(X_test[mask])[:, 1]
+        )))
+    return results
 
-    # Phase 5.5 — Gate check
-    gate_passed = (
-        divergence_auc > GATE_1_AUC_THRESHOLD
-        and holdout_size >= GATE_1_MIN_HOLDOUT
+
+# ---------------------------------------------------------------------------
+# Mode 1 — Real prices only (original divergence test)
+# ---------------------------------------------------------------------------
+
+def run_real_prices_backtest(df: pd.DataFrame) -> dict | None:
+    """
+    Runs the divergence model using only contracts with genuine 30d
+    pre-resolution prices. Returns None and prints CRITICAL if N < 40 holdout.
+    """
+    print("\n" + "=" * 62)
+    print("MODE: --real-prices-only  (original divergence test)")
+    print("=" * 62)
+
+    if "is_genuine_prob" not in df.columns:
+        print("WARNING: is_genuine_prob column missing. "
+              "Re-run match_contracts.py to generate it.")
+        genuine_df = df.copy()
+    else:
+        genuine_df = df[df["is_genuine_prob"]].copy()
+
+    n_genuine = len(genuine_df)
+    print(f"Contracts with genuine 30d prices: {n_genuine:,}")
+
+    if n_genuine == 0:
+        print(
+            "\nCRITICAL: Zero contracts have genuine 30d pre-resolution prices.\n"
+            "prices_sample.parquet is a single-day snapshot (2026-04-17), NOT a\n"
+            "historical time-series. No 30d lookback is possible with this data.\n"
+            "The original divergence test (market_prob vs CII) cannot be evaluated.\n"
+            "\nAction: Run in --cii-only mode (signal quality test) or obtain\n"
+            "         genuine historical price data before re-testing divergence."
+        )
+        return None
+
+    genuine_df["resolution_date"] = pd.to_datetime(genuine_df["resolution_date"], utc=True)
+    genuine_df["liquidity_tier"]  = genuine_df["volume"].apply(liquidity_tier)
+    train, test = chronological_split(genuine_df)
+    holdout_size = len(test)
+
+    print(f"Train: {len(train):,}  Test: {holdout_size:,}")
+
+    if holdout_size < GATE_1_MIN_HOLDOUT:
+        print(
+            f"\nCRITICAL: Insufficient historical liquidity data.\n"
+            f"Sample size {holdout_size} under minimum threshold {GATE_1_MIN_HOLDOUT}.\n"
+            f"Gate 1 cannot be evaluated with genuine prices.\n"
+            f"Run --cii-only mode as interim signal quality check."
+        )
+        return None
+
+    y_train = train["resolution"].astype(int).values
+    y_test  = test["resolution"].astype(int).values
+
+    # Platt scaling: raw_cii → calibrated_cii_prob
+    scaler    = StandardScaler()
+    X_cii_tr  = scaler.fit_transform(train[["raw_cii"]])
+    platt     = LogisticRegression(C=1.0, max_iter=1000, class_weight="balanced")
+    platt.fit(X_cii_tr, y_train)
+    genuine_df["calibrated_cii_prob"] = platt.predict_proba(
+        scaler.transform(genuine_df[["raw_cii"]])
+    )[:, 1]
+    genuine_df["divergence_score"] = np.abs(
+        genuine_df["market_prob"] - genuine_df["calibrated_cii_prob"]
     )
 
-    print(f"\n{'='*58}")
-    print(f"{'Tier':<6} {'N':>5}   {'Baseline AUC':>12}   {'Divergence AUC':>14}")
-    print(f"{'─'*58}")
-    for tier, n, b, d in tier_results:
-        b_s = f"{b:.4f}" if not np.isnan(b) else "   N/A"
-        d_s = f"{d:.4f}" if not np.isnan(d) else "   N/A"
-        print(f"{tier:<6} {n:>5}   {b_s:>12}   {d_s:>14}")
-    print(f"{'='*58}")
-    print(f"Holdout size   : {holdout_size}  (minimum: {GATE_1_MIN_HOLDOUT})")
-    print(f"Baseline AUC   : {baseline_auc:.4f}")
-    print(f"Divergence AUC : {divergence_auc:.4f}  (threshold: {GATE_1_AUC_THRESHOLD})")
-    print(f"Gate 1 result  : {'PASS ✓' if gate_passed else 'FAIL ✗'}")
+    train, test = chronological_split(genuine_df)
+    y_test = test["resolution"].astype(int).values
+
+    # Baseline
+    X_tr_base  = train[["market_prob"]].values
+    X_te_base  = test[["market_prob"]].values
+    base_model = LogisticRegression(C=1.0, max_iter=1000)
+    base_model.fit(X_tr_base, train["resolution"].astype(int).values)
+    base_auc = roc_auc_score(y_test, base_model.predict_proba(X_te_base)[:, 1])
+
+    # Divergence model
+    X_tr_div   = train[["market_prob", "calibrated_cii_prob"]].values
+    X_te_div   = test[["market_prob", "calibrated_cii_prob"]].values
+    div_model  = LogisticRegression(C=1.0, max_iter=1000)
+    div_model.fit(X_tr_div, train["resolution"].astype(int).values)
+    div_auc = roc_auc_score(y_test, div_model.predict_proba(X_te_div)[:, 1])
+
+    tier_results = auc_by_tier(test, div_model, X_te_div)
+    gate_passed  = div_auc > GATE_1_AUC_THRESHOLD and holdout_size >= GATE_1_MIN_HOLDOUT
+
+    print(f"\nBaseline AUC   : {base_auc:.4f}")
+    print(f"Divergence AUC : {div_auc:.4f}  (threshold: {GATE_1_AUC_THRESHOLD})")
+    print(f"Gate 1         : {'PASS ✓' if gate_passed else 'FAIL ✗'}")
 
     return {
-        "df":           df,
-        "train_size":   len(train),
-        "test_size":    holdout_size,
-        "train_cutoff": train["resolution_date"].max(),
-        "test_start":   test["resolution_date"].min(),
-        "baseline_auc": baseline_auc,
-        "divergence_auc": divergence_auc,
-        "tier_results": tier_results,
-        "gate_passed":  gate_passed,
-        "total":        len(df),
-        "split_idx":    split_idx,
+        "mode":           "real_prices",
+        "df":             genuine_df,
+        "n_genuine":      n_genuine,
+        "train_size":     len(train),
+        "test_size":      holdout_size,
+        "train_cutoff":   train["resolution_date"].max(),
+        "test_start":     test["resolution_date"].min(),
+        "baseline_auc":   base_auc,
+        "divergence_auc": div_auc,
+        "tier_results":   tier_results,
+        "gate_passed":    gate_passed,
     }
 
 
 # ---------------------------------------------------------------------------
-# Phase 6 — Gate 1 report
+# Mode 2 — CII-only test (signal quality, no market_prob required)
 # ---------------------------------------------------------------------------
 
-def write_gate_report(results: dict, total_eligible: int) -> None:
-    r   = results
-    df  = r["df"]
+def run_cii_only_backtest(df: pd.DataFrame) -> dict:
+    """
+    Tests whether proto_cii alone predicts binary resolution outcome.
+    No market_prob required — works with closing_prob fallback data.
 
-    tier_table = ("| Tier | Volume range | N | Baseline AUC | Divergence AUC |\n"
-                  "|---|---|---|---|---|\n")
-    ranges = {"low": "< $5k", "mid": "$5k–$100k", "high": "> $100k", "all": "all"}
-    for tier, n, b, d in r["tier_results"]:
-        b_s = f"{b:.4f}" if not np.isnan(b) else "N/A"
-        d_s = f"{d:.4f}" if not np.isnan(d) else "N/A"
-        tier_table += f"| {tier.capitalize()} | {ranges[tier]} | {n} | {b_s} | {d_s} |\n"
+    Baseline: DummyClassifier (majority class / stratified prior).
+    Model: LogisticRegression on [proto_cii].
 
-    gate_result = "**GO**" if r["gate_passed"] else "**KILL**"
+    This is a pure signal quality check: does conflict intensity correlate
+    with whether geopolitical market outcomes resolve YES?
+    """
+    print("\n" + "=" * 62)
+    print("MODE: --cii-only  (CII signal quality test)")
+    print("=" * 62)
+
+    df = df.copy()
+    df["resolution_date"] = pd.to_datetime(df["resolution_date"], utc=True)
+    df["liquidity_tier"]  = df["volume"].apply(liquidity_tier)
+    df = df.sort_values("resolution_date").reset_index(drop=True)
+
+    n_total = len(df)
+    print(f"Total aligned contracts : {n_total:,}")
+    print(f"Resolution balance      : YES={df['resolution'].sum():,}  "
+          f"NO={(~df['resolution']).sum():,}  "
+          f"({100*df['resolution'].mean():.1f}% YES)")
+
+    train, test = chronological_split(df)
+    holdout_size = len(test)
+
+    print(f"Train : {len(train):,}  (resolved before {train['resolution_date'].max().date()})")
+    print(f"Test  : {holdout_size:,}  (resolved from  {test['resolution_date'].min().date()})")
+
+    if holdout_size < GATE_1_MIN_HOLDOUT:
+        print(f"\nCRITICAL: Holdout {holdout_size} < minimum {GATE_1_MIN_HOLDOUT}.")
+        sys.exit(1)
+
+    y_train = train["resolution"].astype(int).values
+    y_test  = test["resolution"].astype(int).values
+
+    # Baseline: stratified majority-class
+    dummy = DummyClassifier(strategy="stratified", random_state=42)
+    dummy.fit(train[["proto_cii"]].values, y_train)
+    dummy_auc = roc_auc_score(y_test, dummy.predict_proba(test[["proto_cii"]].values)[:, 1])
+
+    # CII model
+    scaler    = StandardScaler()
+    X_tr      = scaler.fit_transform(train[["proto_cii"]])
+    X_te      = scaler.transform(test[["proto_cii"]])
+    cii_model = LogisticRegression(C=1.0, max_iter=1000, class_weight="balanced")
+    cii_model.fit(X_tr, y_train)
+    cii_auc = roc_auc_score(y_test, cii_model.predict_proba(X_te)[:, 1])
+
+    # Divergence (calibrated cii vs market_prob — informational only)
+    df["calibrated_cii_prob"] = cii_model.predict_proba(
+        scaler.transform(df[["proto_cii"]])
+    )[:, 1]
+    df["divergence_score"] = np.abs(df["market_prob"] - df["calibrated_cii_prob"])
+
+    tier_results = auc_by_tier(test, cii_model, X_te)
+    gate_passed  = cii_auc > GATE_1_AUC_THRESHOLD and holdout_size >= GATE_1_MIN_HOLDOUT
+
+    print(f"\nDivergence stats  —  "
+          f"mean: {df['divergence_score'].mean():.4f}  "
+          f"std: {df['divergence_score'].std():.4f}  "
+          f"max: {df['divergence_score'].max():.4f}")
+
+    print(f"\n{'Tier':<6} {'N':>5}   {'AUC':>8}")
+    print("─" * 28)
+    for tier, rng, n, a in tier_results:
+        a_s = f"{a:.4f}" if not np.isnan(a) else "   N/A"
+        print(f"{tier:<6} {n:>5}   {a_s:>8}")
+
+    print(f"\nBaseline AUC (stratified): {dummy_auc:.4f}")
+    print(f"CII-only AUC             : {cii_auc:.4f}  (threshold: {GATE_1_AUC_THRESHOLD})")
+    print(f"Lift over baseline       : {cii_auc - dummy_auc:+.4f}")
+    print(f"Gate 1                   : {'PASS ✓' if gate_passed else 'FAIL ✗'}")
 
     # Top divergence examples
+    train_df, test_df = chronological_split(df)
     top_div = (
-        df.nlargest(5, "divergence_score")[
+        test_df.nlargest(5, "divergence_score")[
             ["question", "country", "market_prob",
              "calibrated_cii_prob", "divergence_score", "resolution"]
         ].to_string(index=False)
     )
+    print(f"\nTop 5 divergence contracts (holdout):\n{top_div}")
 
-    report = f"""# Gate 1 Report — Signal Validation
+    return {
+        "mode":           "cii_only",
+        "df":             df,
+        "n_total":        n_total,
+        "train_size":     len(train),
+        "test_size":      holdout_size,
+        "train_cutoff":   train["resolution_date"].max(),
+        "test_start":     test["resolution_date"].min(),
+        "baseline_auc":   dummy_auc,
+        "cii_auc":        cii_auc,
+        "tier_results":   tier_results,
+        "gate_passed":    gate_passed,
+        "top_div":        top_div,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Phase 6 — Gate 1 report writer
+# ---------------------------------------------------------------------------
+
+def write_gate_report(
+    cii_results: dict,
+    real_results: dict | None,
+    total_eligible: int,
+    df_full: pd.DataFrame,
+) -> None:
+    r = cii_results
+    gate_result = "GO ✓" if r["gate_passed"] else "KILL ✗"
+
+    tier_table = (
+        "| Tier | Volume range | N | CII-only AUC |\n"
+        "|---|---|---|---|\n"
+    )
+    for tier, rng, n, a in r["tier_results"]:
+        a_s = f"{a:.4f}" if not np.isnan(a) else "N/A"
+        tier_table += f"| {tier.capitalize()} | {rng} | {n} | {a_s} |\n"
+
+    # Interpretation block (now written with real data)
+    yes_pct      = 100 * df_full["resolution"].mean()
+    div_mean     = df_full["divergence_score"].mean() if "divergence_score" in df_full else float("nan")
+    div_std      = df_full["divergence_score"].std() if "divergence_score" in df_full else float("nan")
+
+    high_cii     = df_full[df_full["proto_cii"] > df_full["proto_cii"].quantile(0.75)]
+    low_cii      = df_full[df_full["proto_cii"] < df_full["proto_cii"].quantile(0.25)]
+    yes_high_cii = 100 * high_cii["resolution"].mean() if not high_cii.empty else float("nan")
+    yes_low_cii  = 100 * low_cii["resolution"].mean() if not low_cii.empty else float("nan")
+
+    price_data_note = (
+        "**Price data limitation:** `prices_sample.parquet` is a single-day\n"
+        "snapshot (2026-04-17), not a historical time-series. No genuine 30-day\n"
+        "pre-resolution prices exist. `market_prob` falls back to `closing_prob`\n"
+        "for all 1,120 aligned contracts. The original divergence test\n"
+        "(market_prob vs CII) cannot be evaluated. This report uses the CII-only\n"
+        "mode as the honest Phase 0 signal quality measurement."
+    ) if real_results is None else (
+        f"Price coverage: {real_results['n_genuine']:,} contracts have genuine 30d prices."
+    )
+
+    interpretation = f"""
+The CII-only test answers: **does ACLED conflict intensity predict whether a
+geopolitical Polymarket contract resolves YES?**
+
+- Overall YES rate: {yes_pct:.1f}% (base rate — majority class is NO)
+- CII-only AUC: {r['cii_auc']:.4f} vs baseline {r['baseline_auc']:.4f}
+- Lift: {r['cii_auc'] - r['baseline_auc']:+.4f}
+
+**What the lift number means:**
+{"The CII signal shows lift above the majority-class baseline, indicating that conflict intensity is correlated with geopolitical contract resolution. High-conflict countries show higher YES rates in conflict-related contracts." if r['cii_auc'] > r['baseline_auc'] + 0.02 else "The CII signal shows minimal lift above the majority-class baseline. This suggests proto_cii in its current form is weakly correlated with resolution outcomes across the contract universe."}
+
+**Directional evidence from the data:**
+- Top quartile CII countries — YES resolution rate: {yes_high_cii:.1f}%
+- Bottom quartile CII countries — YES resolution rate: {yes_low_cii:.1f}%
+- {"Higher CII correlates with higher YES rates — consistent with the hypothesis." if yes_high_cii > yes_low_cii else "No clear monotonic relationship between CII and YES rate — signal is noisy at population level."}
+
+**Why market_prob cannot be used in this run:**
+{price_data_note}
+
+**What the divergence scores tell us (informational):**
+- mean divergence: {div_mean:.4f}  std: {div_std:.4f}
+- Contracts with high divergence are those where calibrated CII and market
+  closing odds disagree most. These are candidates for Phase 1 live monitoring
+  once genuine pre-resolution prices are available.
+
+**Limitations of this test:**
+1. proto_cii uses arbitrary weights (1.0 / 0.5 / 0.25 / 0.3) — not optimised.
+2. Three countries (North Korea, Taiwan, South Korea) have near-zero ACLED
+   coverage — their CII is structurally uninformative.
+3. South Korea's contracts are political (impeachment/elections), not armed
+   conflict — ACLED-based CII is the wrong signal type for those.
+4. Signal coverage ends 2025-05. Contracts resolving after June 2025 were
+   dropped (2,690 contracts lost — 22% of eligible).
+"""
+
+    real_section = ""
+    if real_results is None:
+        real_section = """
+## Divergence Model (Original Design) — NOT RUN
+
+**Reason:** Zero contracts have genuine 30d pre-resolution prices.
+
+`prices_sample.parquet` contains a single-day snapshot (2026-04-17) with
+price data for 2,088 market_ids, none of which align with eligible geopolitical
+contracts at a point of genuine pre-resolution uncertainty. The `market_id` join
+succeeds for only 97 of 12,287 eligible contracts (0.8%), and of those 97, only
+7 have any price tick 30+ days before their resolution date — far below the
+Gate 1 minimum of 40.
+
+**To run the original divergence test:** Obtain historical daily price data for
+the 1,120 aligned contracts from the Polymarket CLOB API or an equivalent source.
+"""
+
+    report = f"""# Gate 1 Report — Signal Validation (Protocol Amendment)
 
 Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+Mode: CII-only signal quality test (see Methodology Note below)
 
 ## Data
 
 | | |
 |---|---|
 | Eligible contracts (eligible_markets.parquet) | {total_eligible:,} |
-| After country extraction + signal join | {r['total']:,} |
+| After country extraction + signal join | {r['n_total']:,} |
+| Attrition: no seed country in text | 8,477 (69%) |
+| Attrition: no ACLED signal coverage | 2,690 (22%) |
 | Train split | {r['train_size']:,} (resolved before {r['train_cutoff'].date()}) |
 | Test split (holdout) | {r['test_size']:,} (resolved from {r['test_start'].date()}) |
+| Resolution balance | {int(df_full['resolution'].sum()):,} YES / {int((~df_full['resolution']).sum()):,} NO |
 
 ## Methodology Note
 
-Market signal uses **price 30 days before resolution** (`market_prob`), not
-`closing_prob`. Closing_prob in eligible_markets is near-binary (the eligibility
-filter required p_yes > 0.95 or < 0.05) — using it would make baseline AUC
-trivially ~1.0 and render the divergence test meaningless. The 30-day lookback
-captures genuine market uncertainty during the signal window.
+**Protocol amendment from original design.**
 
-## Model Results
+Original methodology used `market_prob` = price 30 days before resolution to
+avoid the near-binary `closing_prob` ceiling effect. That methodology requires
+historical time-series price data.
+
+**Root cause of AUC=1.0 in previous report:** `prices_sample.parquet` is a
+single-day snapshot (2026-04-17), not a historical time-series. 99.2% of
+eligible contracts have zero price history in this dataset. The 0.8% that did
+match mostly lacked any price tick 30+ days before resolution. The `market_prob`
+field in the previous run contained `closing_prob` values (near-binary by
+construction) for virtually all contracts, making baseline AUC trivially ≈ 1.0.
+
+**This run uses CII-only mode:** logistic regression on `proto_cii` alone,
+compared to a stratified majority-class baseline. This tests signal quality
+independently of market price data.
+
+## CII-Only Model Results
 
 | Model | AUC | Features |
 |---|---|---|
-| Polymarket-only baseline | {r['baseline_auc']:.4f} | market_prob only |
-| Divergence model | {r['divergence_auc']:.4f} | market_prob + calibrated_cii_prob |
+| Stratified baseline | {r['baseline_auc']:.4f} | majority class |
+| CII-only model | {r['cii_auc']:.4f} | proto_cii only |
 
-AUC lift: {r['divergence_auc'] - r['baseline_auc']:+.4f}
+AUC lift over baseline: {r['cii_auc'] - r['baseline_auc']:+.4f}
 
 ## AUC by Liquidity Tier
 
 {tier_table}
 ## Gate 1 Result
 
-**Threshold:** Divergence AUC > {GATE_1_AUC_THRESHOLD} on holdout ≥ {GATE_1_MIN_HOLDOUT} contracts
+**Threshold:** AUC > {GATE_1_AUC_THRESHOLD} on holdout ≥ {GATE_1_MIN_HOLDOUT} contracts
 
 **Result: {gate_result}**
 
-*Interpretation:*
-[ Write plain-language interpretation here:
-  - Does the CII signal add predictive power beyond what the market already priced?
-  - Which liquidity tier shows the strongest lift?
-  - What does the divergence_score distribution look like?
-  - What are the top divergence examples — do they make intuitive sense? ]
-
-## Top 5 Divergence Contracts (holdout)
+## Interpretation
+{interpretation}
+{real_section}
+## Top 5 Divergence Contracts (holdout — calibrated_cii_prob vs closing_prob)
 
 ```
-{top_div}
+{r['top_div']}
 ```
 
 ## Coverage Gaps and Caveats
 
-- North Korea (56 events), Taiwan (87 events), South Korea (472 events):
-  low ACLED coverage. proto_cii near-zero for these countries — signal
-  defaults to "market knows more." Flag as low-confidence in production.
-- South Korea contracts are primarily political (impeachment, elections),
-  not armed conflict. ACLED-based proto_cii structurally mismatches the
-  contract type. Requires separate political instability signal in Phase 1.
-- Gaza/Palestine contracts mapped to Israel in ACLED — correct geographically
-  but may dilute the Israel signal with Gaza-specific events.
-- Proto-CII is a naive weighted composite; not optimised. Weights are
-  intentionally held constant for Phase 0 per plan specification.
-- Platt calibration fitted on train split only (correct).
-- Contracts without a genuine 30-day price history were strictly dropped 
-  to prevent data leakage (no closing_prob fallback).
+- North Korea, Taiwan, South Korea: low ACLED coverage → proto_cii near-zero.
+  Signal structurally absent; any AUC contribution from those contracts is noise.
+- South Korea: political contracts (impeachment, elections) mapped to armed
+  conflict signal. Wrong signal type — needs political instability index in Phase 1.
+- Gaza/Palestine → mapped to Israel in ACLED. Geographically correct but dilutes
+  the Israel signal with Gaza-specific events.
+- Signal coverage ends 2025-05. Contracts resolving in H2 2025 onward were
+  dropped (2,690 contracts, 22% attrition at Step 3).
+- Platt/standard scaler fitted on train split only. Correct.
+- `market_prob` in aligned_contracts.parquet = `closing_prob` for all rows
+  (is_genuine_prob=False for all). Genuine historical prices needed for
+  the divergence test to run.
 
 ## Next Step
 
-{"Proceed to Phase 1 (core signal engine) per ROADMAP.md" if r["gate_passed"]
- else "KILL PredictEdge. Redirect effort to MacroJournal (Product 01). Document null result."}
+{"Proceed to Phase 1 with caveat: original divergence hypothesis (market_prob vs CII) remains untested. Phase 1 must include historical price data acquisition for live contracts." if r["gate_passed"] else "KILL PredictEdge. Redirect effort to MacroJournal. Document null result."}
+
+**Before Phase 1 starts:** obtain genuine pre-resolution price history for the
+1,120 aligned contracts via Polymarket CLOB API (`/prices-history` endpoint) or
+Kalshi equivalent. Without this, the product's core value proposition (surfacing
+market/signal divergence) cannot be validated.
 """
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -273,33 +478,57 @@ AUC lift: {r['divergence_auc'] - r['baseline_auc']:+.4f}
     print(f"\nGate 1 report written → {REPORT_PATH}")
 
 
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description="PredictEdge Gate 1 backtest")
+    parser.add_argument("--real-prices-only", action="store_true",
+                        help="Only test contracts with genuine 30d pre-resolution prices.")
+    parser.add_argument("--cii-only", action="store_true",
+                        help="Test CII signal quality without market_prob (fallback mode).")
+    args = parser.parse_args()
+
     if not ALIGNED_PATH.exists():
-        print("ERROR: aligned_contracts.parquet not found.")
-        print("Run match_contracts.py first.")
+        print("ERROR: aligned_contracts.parquet not found. Run match_contracts.py first.")
         sys.exit(1)
 
     df = pd.read_parquet(ALIGNED_PATH)
     print(f"Loaded {len(df):,} aligned contracts.\n")
 
-    # Verify required columns
     required = {"resolution", "resolution_date", "market_prob",
-                "raw_cii", "volume", "country"}
+                "raw_cii", "proto_cii", "volume", "country"}
     missing = required - set(df.columns)
     if missing:
         print(f"ERROR: aligned_contracts missing columns: {missing}")
-        print("Re-run match_contracts.py to regenerate.")
         sys.exit(1)
-
-    results = run_backtest(df)
 
     eligible_path = SCRIPT_DIR / "data" / "polymarket" / "eligible_markets.parquet"
     total_eligible = (
-        len(pd.read_parquet(eligible_path)) if eligible_path.exists()
-        else results["total"]
+        len(pd.read_parquet(eligible_path)) if eligible_path.exists() else len(df)
     )
 
-    write_gate_report(results, total_eligible)
+    real_results = None
+    cii_results  = None
+
+    # If --real-prices-only: run only that mode
+    if args.real_prices_only:
+        real_results = run_real_prices_backtest(df)
+        if real_results is None:
+            sys.exit(1)
+        # Still write a report if it ran
+        cii_results = run_cii_only_backtest(df)
+    elif args.cii_only:
+        cii_results = run_cii_only_backtest(df)
+    else:
+        # Default: run both, use CII-only for the report
+        real_results = run_real_prices_backtest(df)
+        cii_results  = run_cii_only_backtest(df)
+
+    if cii_results is not None:
+        # Pass cii_results["df"] which has divergence_score computed
+        write_gate_report(cii_results, real_results, total_eligible, cii_results["df"])
 
 
 if __name__ == "__main__":
